@@ -4,6 +4,7 @@ import hashlib
 import json
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,53 @@ import pytest
 from backlog_harness.provider_lock import (
     coordinator,
 )
+
+
+@pytest.mark.parametrize(
+    "kind,action",
+    [
+        ("answer", "resume"),
+        ("answer", "hold"),
+        ("allow", "needs_answer"),
+        ("cancel", "cancel"),
+        ("retry_blocked", "resume"),
+    ],
+)
+def test_saved_decision_assessment_is_readonly_and_identity_bound(kind, action):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from backlog_harness.decision import ASSESS_INSTRUCTION, assess_saved
+
+    evidence = {
+        "request": {
+            "decision_id": "d" * 64,
+            "workspace": "/workspace",
+            "decision": {"kind": kind, "answer": "  exact\nanswer  "},
+        },
+        "revision": "r" * 64,
+        "source": "Complete pending question and conditions.",
+    }
+    result = {
+        "decision_id": "d" * 64,
+        "revision": "r" * 64,
+        "action": action,
+        "reason": "The user selected this option.",
+        "next_action": "Resume preserved work.",
+    }
+    agents = type("Agents", (), {"ask": AsyncMock(return_value=result)})()
+    assert asyncio.run(assess_saved(agents, evidence)) == result
+    agents.ask.assert_awaited_once_with(
+        "assess_decision", evidence=evidence, instruction=ASSESS_INSTRUCTION, cwd="/workspace"
+    )
+    assert "read-only" in ASSESS_INSTRUCTION and "not consent" in ASSESS_INSTRUCTION
+    agents.ask.return_value = {**result, "revision": "newer"}
+    with pytest.raises(ValueError, match="does not match"):
+        asyncio.run(assess_saved(agents, evidence))
+    agents.ask.return_value = {**result, "action": "delete_everything"}
+    with pytest.raises(ValueError, match="exceeds"):
+        asyncio.run(assess_saved(agents, evidence))
+
 
 FIXTURE = Path(__file__).parent / "fixtures/decision_provider.py"
 
@@ -97,7 +145,8 @@ def finish(process):
     "kind,answer",
     [("allow", None), ("cancel", None), ("answer", "choice B"), ("answer", "custom answer")],
 )
-def test_cli_persists_exact_decision_once_and_preserves_work(project, kind, answer):
+@pytest.mark.parametrize("online", [True, False])
+def test_cli_persists_exact_decision_once_and_preserves_work(project, kind, answer, online):
     config, config_path, request, record_path = project
     if kind == "answer":
         record = json.loads(record_path.read_text())
@@ -107,7 +156,7 @@ def test_cli_persists_exact_decision_once_and_preserves_work(project, kind, answ
         record_path.write_text(json.dumps(record))
         request["observed"]["revision"] = revision(record_path)
     request["decision"] = {"kind": kind, "answer": answer}
-    with coordinator(config):
+    with coordinator(config) if online else nullcontext():
         code, first = finish(invoke(config_path, request))
         assert code == 0 and first["status"] == "applied" and first["persisted"] is True
         before = record_path.read_bytes()
@@ -189,13 +238,23 @@ def test_lost_acknowledgement_is_unknown_and_retry_does_not_duplicate(project):
         assert len(json.loads(path.read_text())["decisions"]) == 1
 
 
-def test_no_upgrade_lease_refuses_before_agent_launch(project):
+@pytest.mark.parametrize("stopped_before", [False, True])
+def test_standalone_decision_persists_and_retries_without_scheduler(project, stopped_before):
     config, config_path, request, path = project
-    before = path.read_bytes()
+    if stopped_before:
+        with coordinator(config):
+            pass
+    # Decisions must not initialize or depend on scheduler state.
+    scheduling = Path(config["state"]) / "control" / "scheduling.json"
+    scheduling.parent.mkdir(parents=True, exist_ok=True)
+    scheduling.write_text("invalid unrelated scheduling state")
     code, result = finish(invoke(config_path, request))
-    assert code == 3 and result["persisted"] is False
-    assert not list(Path(config["state"]).glob("*/request.json"))
+    assert code == 0 and result["persisted"] is True
+    before = path.read_bytes()
+    code, replay = finish(invoke(config_path, request))
+    assert code == 0 and replay["status"] == "already_applied"
     assert path.read_bytes() == before
+    assert scheduling.read_text() == "invalid unrelated scheduling state"
 
 
 def test_result_identity_mismatch_is_never_reported_as_persisted(project):
@@ -490,13 +549,28 @@ def test_decision_running_deadline_reports_unknown_preserves_id_and_reaps_agent(
         assert retry["decision_id"] == result["decision_id"]
 
 
-def test_allow_grants_named_permission_in_grant_or_withhold_question(project):
+@pytest.mark.parametrize(
+    "question,kind,options",
+    [
+        (
+            "Authorize this verification, or keep that verification paused?",
+            "approval",
+            ["Authorize this verification", "Keep it paused"],
+        ),
+        (
+            "Can you unlock the Mac running this session and tell me when it is unlocked?",
+            "prerequisite_recheck",
+            ["Unlock and confirm", "Keep the Mac locked for now"],
+        ),
+    ],
+)
+def test_allow_resumes_single_affirmative_path(project, question, kind, options):
     config, config_path, request, path = project
     record = json.loads(path.read_text())
     record.update(
-        question="Authorize this verification, or keep that verification paused?",
-        kind="approval",
-        options=["Authorize this verification", "Keep it paused"],
+        question=question,
+        kind=kind,
+        options=options,
         candidate=None,
     )
     path.write_text(json.dumps(record))
@@ -717,14 +791,15 @@ def test_provider_can_report_partial_publication(project, persisted, resolution,
             validate_result(result, request)
 
 
-def test_blocked_comment_retry_persists_once_and_rejects_changed_blocker(project):
+@pytest.mark.parametrize("online", [True, False])
+def test_blocked_comment_retry_persists_once_and_rejects_changed_blocker(project, online):
     config, config_path, request, path = project
     record = json.loads(path.read_text())
     record.update(status="Blocked", question="Service unavailable")
     path.write_text(json.dumps(record))
     request["observed"].update(revision=revision(path), question=record["question"])
     request["decision"] = {"kind": "retry_blocked", "answer": "Service restarted; please recheck"}
-    with coordinator(config):
+    with coordinator(config) if online else nullcontext():
         code, result = finish(invoke(config_path, request))
         assert code == 0 and result["resolution"] == "retry_requested"
         assert result["state"] == "Ready" and result["persisted"] is True
@@ -763,3 +838,305 @@ def test_historical_resolution_cannot_satisfy_new_blocked_retry(project):
     }
     with pytest.raises(ValueError, match="prior resolution cannot satisfy a new retry"):
         validate_result(result, request)
+
+
+@pytest.mark.parametrize(
+    "kind,payload,resolution,state",
+    [
+        ("accept_delivery", {}, "accepted", "Completed"),
+        (
+            "request_changes",
+            {"requested_changes": "Rétablir les libellés"},
+            "changes_requested",
+            "Ready",
+        ),
+        (
+            "request_changes",
+            {"requested_changes": "Wait for prerequisites"},
+            "changes_requested",
+            "Waiting",
+        ),
+        (
+            "request_changes",
+            {"requested_changes": "Repair missing prerequisite"},
+            "changes_requested",
+            "Blocked",
+        ),
+        (
+            "create_followup",
+            {
+                "title": "Improve labels",
+                "type": "Feature",
+                "requested_work": "Clarify the selected item",
+            },
+            "followup_created",
+            "Completed",
+        ),
+    ],
+)
+def test_delivery_action_cli_uses_configured_provider_and_live_lease(
+    project, kind, payload, resolution, state
+):
+    config, config_path, request, _ = project
+    root = Path(config["project"])
+    command = root / "delivery.py"
+    command.write_text("""import json, sys
+from pathlib import Path
+raw = json.load(sys.stdin)
+assert raw["action"] == "delivery_action"
+s = raw["submission"]
+result = {k:s[k] for k in ("decision_id","operation_id","protocol","workspace","item_id")}
+result.update(status="applied", persisted=True, revision="new", locator="backlog/item", detail="Saved")
+result.update(json.loads(Path("outcome.json").read_text()))
+print(json.dumps({"delivery_action":result}))
+""")
+    config["work_item_provider"] = {
+        "type": "file",
+        "command": [sys.executable, "-V"],
+        "delivery_action_command": [sys.executable, str(command)],
+    }
+    config_path.write_text(json.dumps(config))
+    request.update(
+        protocol="delivery-actions-v1",
+        operation_id="f" * 32,
+        observed={"locator": "backlog/item", "revision": "before", "delivery_id": "cycle"},
+        decision={"kind": kind, "payload": payload},
+    )
+    child = (
+        {"item_id": "two", "revision": "c", "locator": "backlog/two"}
+        if kind == "create_followup"
+        else None
+    )
+    (root / "outcome.json").write_text(
+        json.dumps({"resolution": resolution, "state": state, "created_item": child})
+    )
+    probe = [
+        sys.executable,
+        "-m",
+        "backlog_harness",
+        "--config",
+        str(config_path),
+        "--decision-capabilities",
+    ]
+
+    def capabilities():
+        return json.loads(subprocess.check_output(probe))
+
+    assert capabilities()["live_coordinator_protocols"] == []
+    assert capabilities()["standalone_protocols"] == ["delivery-actions-v1"]
+    code, offline = finish(invoke(config_path, request))
+    assert code == 0 and offline["persisted"] is True
+    with coordinator({**config, "work_item_provider": {}}):
+        assert capabilities()["live_coordinator_protocols"] == []
+        assert finish(invoke(config_path, request))[1]["persisted"] is False
+    with coordinator(config):
+        assert capabilities()["live_coordinator_protocols"] == ["delivery-actions-v1"]
+        code, result = finish(invoke(config_path, request))
+        assert code == 0 and result["persisted"] and result["created_item"] == child
+        canonical = json.dumps(request, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        assert result["decision_id"] == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if kind == "accept_delivery":
+            for status in ("applied", "already_applied"):
+                (root / "outcome.json").write_text(
+                    json.dumps(
+                        {
+                            "status": status,
+                            "resolution": resolution,
+                            "state": "Accepted",
+                            "created_item": None,
+                        }
+                    )
+                )
+                code, replay = finish(invoke(config_path, request))
+                if status == "applied":
+                    assert code == 1 and replay["status"] == "unknown"
+                else:
+                    assert code == 0 and replay["status"] == "already_applied"
+        if kind == "request_changes":
+            # A lost response may be retried after the corrected work has been delivered again.
+            (root / "outcome.json").write_text(
+                json.dumps(
+                    {
+                        "status": "already_applied",
+                        "resolution": resolution,
+                        "state": "Completed",
+                        "created_item": None,
+                    }
+                )
+            )
+            code, replay = finish(invoke(config_path, request))
+            assert code == 0 and replay["state"] == "Completed"
+        (root / "outcome.json").write_text(
+            json.dumps({"resolution": "approved", "state": "Ready", "created_item": None})
+        )
+        code, result = finish(invoke(config_path, request))
+        assert code == 1 and result["status"] == "unknown" and result["persisted"] is None
+
+
+def test_human_submission_capability_is_never_advertised_as_standalone(project):
+    config, config_path, _, _ = project
+    command = [sys.executable, str(FIXTURE.resolve())]
+    config["work_item_provider"] = {
+        "type": "file",
+        "command": command,
+        "delivery_action_command": command,
+        "human_submission_command": command,
+    }
+    config_path.write_text(json.dumps(config))
+    probe = [
+        sys.executable,
+        "-m",
+        "backlog_harness",
+        "--config",
+        str(config_path),
+        "--decision-capabilities",
+    ]
+
+    def capabilities():
+        return json.loads(subprocess.check_output(probe))
+
+    stopped = capabilities()
+    assert stopped["supported_protocols"] == ["delivery-actions-v1", "human-submissions-v1"]
+    assert stopped["standalone_protocols"] == ["delivery-actions-v1"]
+    assert stopped["live_coordinator_protocols"] == []
+    delivery_only = {
+        **config,
+        "work_item_provider": {
+            "type": "file",
+            "command": command,
+            "delivery_action_command": command,
+        },
+    }
+    with coordinator(delivery_only):
+        live = capabilities()
+    assert live["supported_protocols"] == ["delivery-actions-v1", "human-submissions-v1"]
+    assert live["standalone_protocols"] == ["delivery-actions-v1"]
+    assert live["live_coordinator_protocols"] == ["delivery-actions-v1"]
+
+
+@pytest.mark.parametrize("reconcile_sdk", [False, True])
+def test_saved_assessment_retry_uses_existing_execution(tmp_path, monkeypatch, reconcile_sdk):
+    import asyncio
+
+    from backlog_harness import human_submission
+
+    request = {
+        "protocol": "human-submissions-v1",
+        "decision_id": "d" * 64,
+        "item_id": "item",
+        "workspace": str(tmp_path),
+        "decision": {"kind": "answer", "answer": " exact answer "},
+    }
+    saved = {
+        "protocol": request["protocol"],
+        "decision_id": request["decision_id"],
+        "item_id": request["item_id"],
+        "workspace": request["workspace"],
+        "persisted": True,
+        "status": "saved",
+        "resolution": "none",
+        "state": "Ready",
+        "revision": "revision",
+        "locator": "backlog/item",
+        "detail": "Saved",
+        "processing": "pending_assessment",
+    }
+    processed = {
+        **saved,
+        "status": "applied",
+        "resolution": "answered",
+        "processing": "processed",
+        "detail": "Applied",
+    }
+    evidence = {
+        "protocol": request["protocol"],
+        "request": request,
+        "revision": "revision",
+        "locator": "backlog/item",
+        "state": "Ready",
+        "source": "question",
+    }
+    proposal = {
+        "decision_id": request["decision_id"],
+        "revision": "revision",
+        "action": "resume",
+        "reason": "Answered",
+        "next_action": "Continue",
+    }
+    calls = 0
+
+    async def provider_operation(config, observed, phase, submitted=None):
+        if phase in {"recover_save", "save"}:
+            return saved
+        if phase == "assessment":
+            return evidence
+        assert phase == "publish" and submitted == proposal
+        return processed
+
+    async def assess_saved(agents, observed, ownership):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            invocation = "a" * 32
+            runtime = Path(agents.config["state"]) / invocation
+            runtime.mkdir(parents=True)
+            payload = {"action": "assess_decision", "evidence": observed}
+            (runtime / "request.json").write_text(json.dumps(payload))
+            ownership[1](invocation, payload)
+            if reconcile_sdk:
+                (runtime / "sdk-execution.json").write_text("{}")
+                raise RuntimeError("Result unavailable")
+            (runtime / "backend-not-started").write_text("Spending authorization changed")
+            raise RuntimeError("Spending authorization changed")
+        return proposal
+
+    monkeypatch.setattr(human_submission, "provider_operation", provider_operation)
+    monkeypatch.setattr(human_submission, "assess_saved", assess_saved)
+    from backlog_harness import codex
+
+    command = ["codex", "--codex-bin", "/chosen/codex"]
+
+    async def reconcile(runtime, invocation, cwd, *, access):
+        assert cwd == request["workspace"]
+        assert access == command
+        return {"status": "completed", "result": proposal}
+
+    monkeypatch.setattr(codex, "reconcile_assessment", reconcile)
+    config = {"state": str(tmp_path / "state"), "project": str(tmp_path.parent), "access": command}
+    agents = type("Agents", (), {"config": config})()
+    folder = tmp_path / "job"
+    first = asyncio.run(human_submission.process(agents, request, folder, require_saved=True))
+    assert first["status"] == "saved" and first["processing"] == "failed"
+    second = asyncio.run(human_submission.process(agents, request, folder, require_saved=True))
+    if reconcile_sdk:
+        assert second == processed and calls == 1
+        return
+    assert second == processed and calls == 2
+    state = json.loads((folder / "submission-state.json").read_text())
+    assert state["attempts"][0]["launch"] == "failed_before_start"
+    assert state["attempts"][0]["launch_error"]["type"] == "SpendingDeferred"
+
+
+def test_submission_journal_and_sdk_input_are_private(tmp_path):
+    import os
+    import stat
+
+    from backlog_harness.human_submission import atomic_json, ownership
+
+    folder = tmp_path / "human-submissions" / "job"
+    folder.mkdir(parents=True, mode=0o755)
+    previous = os.umask(0o022)
+    try:
+        with ownership(folder):
+            assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+            for target in (folder / "submission-state.json", tmp_path / "sdk-execution.json"):
+                target.write_text("{}")
+                target.chmod(0o644)
+                atomic_json(target, {"message": "test"})
+                assert stat.S_IMODE(target.stat().st_mode) == 0o600
+                with pytest.raises(TypeError):
+                    atomic_json(target, {"message": object()})
+                assert json.loads(target.read_text()) == {"message": "test"}
+                assert not list(target.parent.glob("*.tmp"))
+    finally:
+        os.umask(previous)

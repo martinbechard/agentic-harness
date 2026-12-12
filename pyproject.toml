@@ -10,7 +10,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "openai-codex>=0.160.0",
+    "openai-codex>=0.177.3",
     "PyYAML>=6.0.2,<7",
 ]
 
@@ -24,11 +24,24 @@ dev = [
     "ruff>=0.11,<1",
 ]
 
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/docs",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+    "/uv.lock",
+    "/.gitignore",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/backlog_harness"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 100

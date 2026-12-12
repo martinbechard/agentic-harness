@@ -14,7 +14,7 @@ When the human user requests a work item, the provider agent creates it directly
 
 ### P-003: Folders represent status
 
-A work item's folder represents its status, such as ready or holding. Changing status means moving the item to the corresponding folder. The move is a work item change and is published under P-002. Status is not maintained separately in a competing field or shared coordination record.
+Read the configured file layout. In a status-folder layout, moving the record publishes a change of status. In a status-field layout, check the stored status and its permitted folder together. For example, a Ready investigation returns to the investigation queue when its pending decision is resolved. Publish any required move and status edit together under P-002.
 
 ### P-004: Identity survives moves
 
@@ -78,6 +78,14 @@ Replace all steps starting with step 3 with:
 4. Revalidate current revisions and ownership, preserve human decisions and
    unrelated edits, publish only owned lifecycle changes, and verify readback.
    Repeated unchanged checks do not add history or commits.
+
+### UC-006: Resume a saved assignment after a human answer
+
+1. A worker commits its question and checkpoint in its assigned worktree. The primary backlog publishes the question and records the human answer. The two branches may briefly show different states.
+2. During preparation, match the work item, branch, checkpoint, question and conditions to the committed answer. For an older item without a recorded binding, check the actual question revision and the referenced evidence. A different question or a change of scope needs separate resolution.
+3. When the primary record already reflects the answer, reuse the existing worktree and update only its work item and any required folder move. Preserve the worker's evidence and other changes. Verify the committed answer and lifecycle before dispatching one worker. Repeated preparation leaves an already reconciled record alone.
+4. Follow the project's active coordination mode. In normal operation acquire the configured claim for the affected resource. In explicitly claim-free operation skip the claim helper. In both modes check ownership and revisions, serialize provider writes, and reread the result. A competing writer or failed transaction is a runner diagnostic.
+5. If preparation repeatedly fails on the same Ready version, retain the decision and report the failed operation for repair. Ask the user only when a specific choice about their work remains outstanding.
 
 ## Not supported use cases
 

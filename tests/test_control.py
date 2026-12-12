@@ -264,3 +264,26 @@ def test_no_pending_request_is_a_noop(tmp_path):
         assert await control.process(current) is False
 
     asyncio.run(scenario())
+
+
+def test_settings_saved_while_stopped_are_loaded_before_execution(tmp_path):
+    root = tmp_path / "control"
+    root.mkdir()
+    saved_request = request("next", 0, 4)
+    (root / "scheduling.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "revision": 1,
+                "capacity": 4,
+                "mode": "parallel",
+                "request": saved_request,
+                "updated_at": "1234567890",
+            }
+        )
+    )
+    control = SchedulingControl(tmp_path, "new-run", 1)
+    current, _ = harness(control.capacity, control.revision, control.request_id)
+    assert current.capacity == 4
+    assert current.scheduling_revision == 1
+    assert current.scheduling_request_id == saved_request["request_id"]
