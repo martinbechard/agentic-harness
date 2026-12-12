@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import re
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -27,12 +28,16 @@ from .work_item_provider import configured_provider
 
 
 def atomic_json(path, value):
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w") as stream:
-        json.dump(value, stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    # Both submission state and SDK evidence contain the original user input.
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
     descriptor = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(descriptor)
@@ -50,7 +55,13 @@ class SubmissionBusy(BlockingIOError):
 
 @contextmanager
 def ownership(folder):
-    folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Also protect journals created by older releases on the next owned access.
+    descriptor = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(descriptor, 0o700)
+    finally:
+        os.close(descriptor)
     with (folder / "submission.lock").open("a") as handle:
         # Busy means the existing owner or its inherited child is still running.
         # Do not wait in a second submission or launch another assessment.

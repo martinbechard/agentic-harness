@@ -1099,3 +1099,28 @@ def test_confirmed_spending_refusal_allows_saved_assessment_retry(tmp_path, monk
     state = json.loads((folder / "submission-state.json").read_text())
     assert state["attempts"][0]["launch"] == "failed_before_start"
     assert state["attempts"][0]["launch_error"]["type"] == "SpendingDeferred"
+
+
+def test_submission_journal_and_sdk_input_are_private(tmp_path):
+    import os
+    import stat
+
+    from backlog_harness.human_submission import atomic_json, ownership
+
+    folder = tmp_path / "human-submissions" / "job"
+    folder.mkdir(parents=True, mode=0o755)
+    previous = os.umask(0o022)
+    try:
+        with ownership(folder):
+            assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+            for target in (folder / "submission-state.json", tmp_path / "sdk-execution.json"):
+                target.write_text("{}")
+                target.chmod(0o644)
+                atomic_json(target, {"message": "test"})
+                assert stat.S_IMODE(target.stat().st_mode) == 0o600
+                with pytest.raises(TypeError):
+                    atomic_json(target, {"message": object()})
+                assert json.loads(target.read_text()) == {"message": "test"}
+                assert not list(target.parent.glob("*.tmp"))
+    finally:
+        os.umask(previous)
