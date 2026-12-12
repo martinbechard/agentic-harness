@@ -17,15 +17,25 @@ from .codex_circuit import QUOTA_EXIT, CodexUsageLimit
 from .desktop import PINNED_SECTION_ID, notify_archived
 
 
-async def reconcile_assessment(runtime, request, cwd):
+async def reconcile_assessment(runtime, request, cwd, *, access=()):
     """Read the exact SDK execution without resuming, interrupting or starting it."""
     path = Path(runtime) / "sdk-execution.json"
     if not path.exists():
         raise RuntimeError("Prior assessment termination is unconfirmed; no saved SDK identity")
     execution = json.loads(path.read_text())
+    # Only trusted launch configuration can select an executable. The journal
+    # binds that choice but must never supply a command to launch.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--codex-bin")
+    try:
+        configured, _ = parser.parse_known_args(access)
+    except SystemExit as error:
+        raise ValueError("Invalid configured Codex executable") from error
+    codex_bin = configured.codex_bin
     if (
         not isinstance(execution, dict)
         or execution.get("schema_version") != 1
+        or execution.get("codex_bin", codex_bin) != codex_bin
         or execution.get("request") != request
         or execution.get("cwd") != str(cwd)
         or execution.get("invocation") != Path(runtime).name
@@ -44,7 +54,7 @@ async def reconcile_assessment(runtime, request, cwd):
         )
     try:
         async with asyncio.timeout(30):
-            async with AsyncCodexClient(CodexConfig(cwd=str(cwd))) as client:
+            async with AsyncCodexClient(CodexConfig(cwd=str(cwd), codex_bin=codex_bin)) as client:
                 await client.initialize()
                 response = await client.thread_read(execution["thread_id"], include_turns=True)
                 thread = response.thread.model_dump(mode="json", by_alias=True)
@@ -341,6 +351,7 @@ class CodexAdapter:
                 execution_path = Path(os.environ["HARNESS_RESULT"]).with_name("sdk-execution.json")
                 execution = {
                     "schema_version": 1,
+                    "codex_bin": self.codex_bin,
                     "request": request,
                     "cwd": str(cwd),
                     "thread_id": thread.id,

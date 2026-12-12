@@ -310,7 +310,10 @@ async def process(agents, request, folder, *, require_saved=False):
                             from .codex import reconcile_assessment
 
                             observed = await reconcile_assessment(
-                                runtime, invocation, agents.config["project"]
+                                runtime,
+                                invocation,
+                                agents.config["project"],
+                                access=agents.config["access"],
                             )
                             last.setdefault("runtime_observations", []).append(observed)
                             atomic_json(path, state)

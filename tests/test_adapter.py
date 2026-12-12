@@ -159,6 +159,7 @@ def test_saved_decision_assessment_enforces_readonly_sdk_sandbox(tmp_path):
             "next_action",
         }
         execution = json.loads((process.result.parent / "sdk-execution.json").read_text())
+        assert "codex_bin" in execution
         assert execution["thread_id"] == "thread-fixture"
         assert execution["turn_id"] == "turn-fixture"
         assert execution["cwd"] == str(tmp_path)
@@ -284,18 +285,25 @@ def test_reconcile_assessment_reads_exact_terminal_sdk_turn(tmp_path, monkeypatc
             json.dumps([] if change == "malformed identity" else execution)
         )
     capture.with_suffix(".thread.json").write_text(json.dumps(thread))
-    monkeypatch.setattr(
-        codex,
-        "AsyncCodexClient",
-        lambda config: AsyncCodexClient(
+    def client(config):
+        assert config.codex_bin == ("/chosen/codex" if change == "completed" else None)
+        return AsyncCodexClient(
             CodexConfig(
                 cwd=config.cwd,
                 launch_args_override=(sys.executable, str(SERVER.resolve()), str(capture), "read"),
             )
-        ),
-    )
+        )
+
+    monkeypatch.setattr(codex, "AsyncCodexClient", client)
     if change in {"completed", "failed", "interrupted"}:
-        observed = asyncio.run(codex.reconcile_assessment(tmp_path, request, tmp_path))
+        access = []
+        if change == "completed":
+            execution["codex_bin"] = "/chosen/codex"
+            (tmp_path / "sdk-execution.json").write_text(json.dumps(execution))
+            with pytest.raises(ValueError, match="binding changed"):
+                asyncio.run(codex.reconcile_assessment(tmp_path, request, tmp_path))
+            access = ["python", "-m", "backlog_harness.codex", "--codex-bin", "/chosen/codex"]
+        observed = asyncio.run(codex.reconcile_assessment(tmp_path, request, tmp_path, access=access))
         assert observed["turn_id"] == "turn-fixture" and observed["completed_at"] == 123
         assert observed["result"] == (None if change in {"failed", "interrupted"} else result)
     else:
