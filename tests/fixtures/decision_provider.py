@@ -138,6 +138,12 @@ if authority["workspace"] == str(workspace) and path.exists():
         decision["kind"] in ("cancel", "retry_blocked")
         or (decision["kind"] == "allow" and record["kind"] == "approval")
         or (
+            decision["kind"] == "allow"
+            and record["kind"] == "prerequisite_recheck"
+            and "persist Allow as approved and resume the authorized browser-access check"
+            in request["instruction"]
+        )
+        or (
             decision["kind"] == "answer"
             and record["kind"] != "approval"
             and (record["free_text"] or decision["answer"] in record["options"])

@@ -40,7 +40,9 @@ for line in sys.stdin:
                 "createdAt": 1,
                 "updatedAt": 1,
                 "cwd": str(Path.cwd()),
-                "ephemeral": False,
+                "ephemeral": False
+                if mode == "persistent_mismatch"
+                else bool(message["params"].get("ephemeral")),
                 "modelProvider": "openai",
                 "preview": "",
                 "source": "exec",
@@ -48,6 +50,22 @@ for line in sys.stdin:
                 "turns": [],
             },
         }
+        started_thread = result["thread"]
+    elif method == "thread/read":
+        if mode == "read":
+            result = {"thread": json.loads(capture.with_suffix(".thread.json").read_text())}
+        elif mode == "read_failure":
+            send(
+                {"id": message["id"], "error": {"code": -32000, "message": "Metadata unavailable"}}
+            )
+            continue
+        else:
+            metadata = dict(started_thread)
+            if mode == "read_missing_mode":
+                metadata.pop("ephemeral")
+            if mode == "read_null_mode":
+                metadata["ephemeral"] = None
+            result = {"thread": metadata}
     elif method == "thread/name/set":
         result = {}
     elif method == "turn/start":
@@ -79,6 +97,39 @@ for line in sys.stdin:
             },
         }
     )
+    if mode == "success":
+        usage = {
+            "inputTokens": 10,
+            "cachedInputTokens": 2,
+            "outputTokens": 4,
+            "reasoningOutputTokens": 1,
+            "totalTokens": 14,
+        }
+        send(
+            {
+                "method": "turn/started",
+                "params": {
+                    "threadId": "thread-fixture",
+                    "turn": {
+                        "id": "turn-fixture",
+                        "status": "inProgress",
+                        "items": [],
+                        "itemsView": "full",
+                        "startedAt": 100,
+                    },
+                },
+            }
+        )
+        send(
+            {
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "thread-fixture",
+                    "turnId": "turn-fixture",
+                    "tokenUsage": {"last": usage, "total": usage},
+                },
+            }
+        )
     if mode == "block":
         capture.with_suffix(".pid").write_text(str(os.getpid()))
         time.sleep(60)
@@ -93,6 +144,14 @@ for line in sys.stdin:
     )
     if mode != "missing":
         value = {"items": []}
+        if mode == "assessment":
+            value = {
+                "decision_id": "d",
+                "revision": "r",
+                "action": "needs_answer",
+                "reason": "The answer asks for explanation.",
+                "next_action": "Explain the choice.",
+            }
         item = {
             "type": "agentMessage",
             "id": "answer",
@@ -107,6 +166,12 @@ for line in sys.stdin:
                 "params": {"threadId": "thread-fixture", "turnId": "turn-fixture", "item": item},
             }
         )
+    turn_status = {"quota": "failed", "failed": "failed", "interrupted": "interrupted"}
+    error = (
+        {"message": "Usage limit reached", "codexErrorInfo": "usageLimitExceeded"}
+        if mode == "quota"
+        else None
+    )
     send(
         {
             "method": "turn/completed",
@@ -116,7 +181,11 @@ for line in sys.stdin:
                     "id": "turn-fixture",
                     "items": [],
                     "itemsView": "full",
-                    "status": mode if mode in ("failed", "interrupted") else "completed",
+                    "status": turn_status.get(mode, "completed"),
+                    "startedAt": 100,
+                    "completedAt": 102,
+                    "durationMs": 2000,
+                    **({"error": error} if error else {}),
                 },
             },
         }

@@ -2,13 +2,30 @@
 
 The scope is `functional-spec.md`. Historical acceptance records in `archive/previous-workflow` do not apply to this implementation.
 
+## Blocked work and deadlines
+
+| Failure exercised | Observed result | Regression test |
+| --- | --- | --- |
+| An external writer commits a blocker while both queues are idle and the fallback interval is 15 minutes | The count-based and file-observer schedulers each recover the blocker before the next periodic scan and publish one user question. | Methodology adapter, `test_idle_runner_finds_external_blocker_after_wakeup_or_tracker_outage` |
+| Three Ready items arrive while a blocker assessment is running | All three developers start before the assessment is released. A repeated wake preserves the three original assignments. Suppressing the wake still starts them on the fallback scan. | Methodology adapter, `test_three_new_assignments_start_during_slow_blocker_assessment` |
+| Four blocked items need different next steps while one item is unreadable | A developer receives the repair instructions, the integrator receives the saved candidate, the user receives the question, and the dependent item enters the queue. The dashboard agrees with the tracker and retains each transition in history. | Methodology adapter, `test_runner_routes_each_blocked_item_to_its_next_owner` |
+| Preparation and the subsequent handoff check both time out | The runner stops both agents. One handoff check routes the item back to recovery, which publishes the next decision without another user click. | Methodology adapter, `test_blocked_work_exits_even_if_recovery_cannot_start_it[preparation_timeout]` |
+| A lock or rejected commit prevents one timeout update | The second item moves to Blocked. Both deadline notices survive interruption after a commit. After restart the first item moves to Blocked or keeps a newer completion. | Methodology adapter, `test_overdue_neighbor_progresses_across_restart` |
+| A saved answer has no readable result | The expired item moves to Blocked with a reference to the saved request. The runner then publishes the next decision and queues the dependent item. | Methodology adapter, `test_blocked_work_exits_even_if_recovery_cannot_start_it[decision_deadline]` |
+| The watchdog process dies during a folder move or immediately before Git commits the timeout | The watchdog restarts or the runner independently finishes the move. One timeout is committed, the dependent returns to the queue, and the next decision reaches the user. An unrelated staged change and a newer committed completion both survive. | Methodology adapter, `test_process_death_before_timeout_commit_recovers_once` and `test_blocked_work_exits_even_if_recovery_cannot_start_it[deadline_write_crash]` |
+| The controller restarts with overlapping records for an interrupted preparation | It keeps the original failed check, discards the duplicate pending check, and routes the exact revision to recovery once. | Runner, `test_restart_adopts_one_existing_failed_preparation_check` |
+| All developer slots are occupied when two new blockers arrive and the first assessment returns an invalid transition | The other item gets a turn. The retry receives the previous result. Both leave Blocked while the original three developers keep their slots. Empty polls launch no more assessments. | Methodology adapter, `test_three_new_assignments_start_during_slow_blocker_assessment[fallback-scan]` |
+| The entire backlog disappears and then returns | The board retains the last readable items and date, or reports unavailability on a cold start. Repeated counts produce one incident. Both schedulers resume when the directory returns. | Methodology adapter, `test_whole_backlog_outage_retains_items_until_first_successful_read` and `test_idle_runner_finds_external_blocker_after_wakeup_or_tracker_outage`. Runner, `test_all_failed_inventory_counts_must_recover_before_another_incident` |
+| Recovery fails, retries, publishes a handoff and loses its activity log | The first failure and latest result survive. Recent progress and the selected item show the same latest attempt and time. | Methodology adapter, `test_recovery_results_survive_restarts_without_confusing_polls_with_attempts` and `tests/recovery_progress_browser.cjs` |
+| An unchanged work item is touched after development succeeds | The tracker keeps the original handoff and deadline. A material change to the instructions permits development. | Methodology adapter, `test_developer_handoff_tracks_instructions_across_scans` and the two integration deadline cases in `test_blocked_work_exits_even_if_recovery_cannot_start_it` |
+
 ## Use case audit
 
 | Requirement | Implementation | Executed evidence |
 | --- | --- | --- |
 | UC-001: next ready item | Access-agent selection; development-agent status ownership; explicit outcome | `test_success_and_user_action_are_updated_by_development_agent`; separate-project delivery and merge |
-| UC-002: timeout | Independent process timeout, group kill/reap, provider failure record, retry/hold | `test_timeout_kills_before_retry_and_limits_to_two_retries`; `test_actual_timeout_processes_are_reaped_before_hold` |
-| UC-003: exception/crash | Failed outcomes and stopped-process detection; failure classification | `test_exception_nontransient_holds_and_transient_retries`; `test_stopped_process_without_running_item_uses_failure_policy`; real transient failure/retry |
+| UC-002: timeout | Independent process timeout, group kill/reap, record the failure, retry, then request a user decision | `test_timeout_kills_before_retry_and_limits_to_two_retries`; `test_actual_timeout_processes_are_reaped_before_escalation` |
+| UC-003: exception/crash | Failed outcomes and stopped-process detection; failure classification | `test_exception_nontransient_escalates_and_transient_retries`; `test_stopped_process_without_running_item_uses_failure_policy`; real transient failure/retry |
 | UC-004: no ready item | Polling interval with idle capacity | `test_no_ready_items_wait_and_pause_during_provider_query`; separate-project dependency wait |
 | UC-005: pause | Blocks new/retry dispatch, lets active attempts finish | `test_interrupted_recovery_preserves_workspace_and_waits_for_resume`; foreground CLI test |
 | UC-006: resume | Wakes polling and dispatch | `test_foreground_cli_pause_resume_and_epic_exit` |
@@ -21,16 +38,21 @@ The scope is `functional-spec.md`. Historical acceptance records in `archive/pre
 | UC-013: interrupted recovery | Inspect local item, reuse worktree/branch, instruct assessment before continuing | `test_real_process_recovery_and_retry[interrupted]`; stopped-parent/live-child cleanup |
 | UC-014: restart if not resumable | Replacement instructions preserve unrelated work while restarting | `test_real_process_recovery_and_retry[restart]` |
 | UC-015: explicit human decision | Configured provider agent, exact observation binding, stable decision identity, shared access lock, validated result | Synthetic decision CLI tests: allow/cancel/answers, stale refusal, worktree handoff, duplicate clicks, lost acknowledgement, old-runner refusal |
+| UC-016: recover Blocked items | Verify the next status and its handoff, respect current scope, resume interrupted publication and bound unsuccessful assessments. | [Current recovery tests](#current-blocked-recovery) |
 
 ## Principles and exclusions
 
-- **P-001:** All provider operations go through the access-agent command. Normal status changes occur in the development-agent command. The Codex adapter supports an independently configured model and reasoning effort per role.
+- **P-001:** The file tracker can discover eligible work and publish recovery updates directly. Agent-managed trackers use separate calls for reading, assessment and writing. The developer records its own delivery outcome. The Codex adapter supports an independently configured model and reasoning effort per role.
 - **P-002:** CLI prompts address the human user explicitly. Pause/resume is exercised through actual stdin; user-action questions are stored by the development test agent.
 - **P-003:** `test_every_activity_has_matching_console_log_and_otel_record` checks identical content and timestamps across console, JSONL activity log, and OTLP JSON log export. Actual process output streaming and incomplete UTF-8 are covered separately.
 - **P-004:** Item-specific access commands and development commands run in the item's worktree. Separate-project tests verify committed waiting checkpoints publish lifecycle-only state without merging unfinished product files. Delivered product records still publish through Git merge. Merge instructions explicitly require reconciliation of conflicting attempt information.
-- **P-005:** Tests cover transient retries, nontransient holding, timeout exhaustion, and recovery. Two automatic retries are shared by delivery and interruption recovery within the foreground run.
+- **P-005:** Tests cover transient retries, questions for nontransient failures, timeout exhaustion, and recovery. Holding requires an explicit user decision. Two automatic retries are shared by delivery and interruption recovery across controller restarts until the item has a confirmed handoff.
 - **P-006:** Integration fixtures initialize a separate temporary Git project outside this checkout, with status folders, work item creation/update, dependencies, defect recording, independent worktrees, combined tests, and delivery merges. No production backlog is used.
 - Manual item selection, automatic selection of human answers, direct provider transactions, dashboards, harness-owned review/proof gates, and retired transports have no implementation or public command. The wheel contains only `__init__`, `__main__`, `adapter`, `cli`, `codex`, `decision`, `engine`, `process`, and `provider_lock`.
+
+## Verification required for revised file-backlog dispatch
+
+The [failure-injection scenarios](design/failure-checks.md#acceptance-scenarios-for-the-revised-design) are release criteria for the revised file adapter and scheduler. Historical verification results below describe the earlier implementation. For each scenario, record the observed assignment count, final persisted state, and matching dashboard activity before marking the revised behavior verified.
 
 ## Verification results
 
@@ -256,6 +278,15 @@ Evidence: `.agent-ops/provider-eligibility-fix/coverage.json`,
 A file provider command is now required; missing commands fail configuration
 validation instead of falling back to the faulty stored-status count.
 
+### Current Blocked recovery
+
+The restart test starts two real controllers in succession against a disposable Git project. It kills the first while its developer is working, edits the work item, and adds an independent item. The second controller must recognize the surviving developer, use the free slot, and send the original developer’s finished candidate to integration. The assertions require one development attempt, a committed product on the primary branch, and a Completed work item. Both tracker modes run this scenario. [Restart and completion test](../tests/test_project.py)
+
+- The controller tests cover concurrent delivery and recovery, timeouts, fair scheduling across blockers, cancellation, revision checks, retained attempts, and one error per tracker outage across restarts. [Scheduler tests](../tests/test_engine.py)
+- The disposable project tests run the access and development processes against a real Git tracker. They cover interrupted writes after a status change, lost acknowledgements, a human intervening before restart, and a Ready repair that preparation repeatedly refuses. The GitHub cases use a simulated paginated issue service. [Project tests](../tests/test_project.py)
+- The file adapter’s `test_runner_recovery_e2e.py` in dev-methodology runs the controller against a disposable backlog. It exercises declined preparation, invalid proposals, review without a candidate, timeouts, unavailable reads, restart, invalid or closed prerequisites and a killed writer in both observer and count-only scheduling. `test_recovery_update.py` kills the writer at four stages and checks that recovery preserves unrelated staged changes.
+- The requirement for a live, writable tracker and the behavior during an outage are part of [the transition rules](functional-spec.md#uc-016-recheck-blocked-work).
+
 ### Periodic Blocked recovery (2026-10-05, source checkout)
 
 UC-016 adds a provider count every 900 seconds by default, followed by one
@@ -308,3 +339,27 @@ These tests use deterministic provider agents and temporary Git repositories.
 No live model, installed external provider migration, deployment, or running
 harness restart was performed. External providers must implement the Waiting
 convention and count exclusions described in the provider protocol.
+
+
+## Answered-assignment recovery
+
+| Claim | Executable evidence |
+| --- | --- |
+| Duplicate polls, process restarts and changing evidence cannot spend more than four named recovery passes in an episode. A parked item releases the scheduler for another item. | `tests/test_engine.py::test_named_recovery_has_a_finite_restart_safe_budget` exercises the actual SQLite transitions with every combination of completion or controller loss across four passes. |
+| A repaired tracker can complete a saved proposal. Publication failures cause no synthetic user question. | `tests/test_project.py::test_named_recovery_detects_a_false_ack_and_survives_restart` and `test_interrupted_publication_is_verified_even_after_blocked_count_drops_to_zero` cover refused writes, partial publication, restart and superseding human decisions. |
+| A matching answer can reach development in the exact saved worktree. | The methodology file-provider test `test_runner_dispatches_the_answered_assignment_after_an_initial_refusal` runs the controller, Git and the provider with a scripted model. It expects two preparations, one development launch and the original decision on the branch, both with a fresh allowance and with only the last pass available. |
+
+From the harness checkout, run the receipt and restart cases with its test environment. The following commands assume the methodology checkout is beside it and that the test interpreter has both projects' test dependencies.
+
+```sh
+.venv/bin/python -m pytest -q tests/test_engine.py::test_named_recovery_has_a_finite_restart_safe_budget tests/test_project.py::test_named_recovery_detects_a_false_ack_and_survives_restart
+PYTHONPATH="$PWD/src:$PWD/../dev-methodology/adapters/codex/backlog-harness" .venv/bin/python -m pytest -q ../dev-methodology/adapters/codex/backlog-harness/tests/test_recovery_update.py ../dev-methodology/adapters/codex/backlog-harness/tests/test_runner_recovery_e2e.py
+```
+
+The file-provider run checks both the successful handoff and the stop conditions. Persistent preparation refusals must produce a repair diagnostic. An unverified checkpoint can reach the existing reconciliation hold. Genuine release-selection questions must still reach the user. Both suites use temporary repositories or databases.
+
+## Whole-item completion with the file tracker
+
+The paired methodology checkout maintains the [completion graph, transition matrix and counterexamples](../../dev-methodology/adapters/codex/backlog-harness/verification/completion/README.md). The model follows an item from intake to Completed or a specific User Action Required. Awaiting acceptance is an intermediate step. The normal workflow includes acceptance and requests for changes. The strict check also examines persistent technical stops and cycles with an optional exit in each scheduler.
+
+With the two checkouts beside each other, run `.venv/bin/python ../dev-methodology/adapters/codex/backlog-harness/verification/completion/audit.py --harness .` from the controller checkout. Add `--strict` to test the completion property.

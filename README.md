@@ -2,7 +2,7 @@
 
 Run ready backlog items through development agents. A work item access agent chooses ready work using the project's provider and dependencies. Development agents update their own items; a separate merge agent checks and integrates finished work. Before selection, the access agent reconciles committed waiting checkpoints into the published backlog without merging unfinished product changes. Newer human decisions and delivered completion take precedence over stale branch records; conflicts remain undispatched and are reported.
 
-The scope is [the approved functional specification](docs/functional-spec.md). The runtime supports its sixteen use cases: dispatch, bounded retries, waiting, pause/resume, user-action outcomes, parallel backlog and epic delivery, defect recording, integration, interrupted-work recovery, and explicit human decisions on pending requests.
+The scope is [the draft functional specification](docs/functional-spec.md). Its [design overview](docs/functional-spec.md#how-a-change-reaches-the-shared-branch) shows the delivery roles and scheduling modes. The runtime supports its sixteen use cases: dispatch, bounded retries, waiting, pause/resume, user-action outcomes, parallel backlog and epic delivery, defect recording, integration, interrupted-work recovery, and explicit human decisions on pending requests.
 
 ## Run
 
@@ -47,7 +47,7 @@ thread_cleanup:
   completed_age: 300
 ```
 
-Use a model available to your Codex account. The bundled adapter uses the official `openai-codex` Python SDK and its matching local app-server runtime. It reuses Codex authentication and the configured sandbox; permission escalation is denied for these unattended invocations. Optional arguments are `--model` and `--effort`. Role instructions are supplied through the SDK's `developer_instructions` parameter and assignments through its turn input. Agents use project instructions and provider/delivery skills for backlog and integration conventions. There is no context-file or shell-wrapper requirement.
+Use a model available to your Codex account. The bundled adapter uses the official `openai-codex` Python SDK and its matching local app-server runtime. It reuses Codex authentication and the configured sandbox; permission escalation is denied for these unattended invocations. Optional arguments are `--model`, `--effort`, `--codex-bin`, and `--auto-compact-token-limit`. The compaction threshold accepts a positive token count and defaults to 65000; set it per command to compare compaction frequency and cost across trials. The optional runtime path selects a specific installed Codex app-server executable through the SDK; otherwise the SDK uses its bundled runtime. An explicit model preserves both selections for every assignment. Without an explicit model, item-authoring assignments retain the default of `gpt-6.3-astra` with high effort. Role instructions are supplied through the SDK's `developer_instructions` parameter and assignments through its turn input. Agents use project instructions and provider/delivery skills for backlog and integration conventions. There is no context-file or shell-wrapper requirement.
 
 ```sh
 uv run agentic-harness --config config.yaml
@@ -127,6 +127,10 @@ and `paths: [backlog/ready]`. GitHub label-based queues use `type: github`, an e
 for scope, exclusions, timeout, and format limits. Merge and epic-completion checks
 retain their separate behavior.
 
+## Deprioritized work and technical failures
+
+Holding records an explicit user decision to deprioritize work. In either scheduling mode a nontransient failure or exhausted retry allowance goes to User Action Required with one specific question and the record of previous attempts. The access agent preserves the candidate and verifies the published question.
+
 ## Wait for dependencies
 
 `Waiting` means an item can proceed once its valid prerequisites finish. `Blocked`
@@ -140,7 +144,7 @@ Completed and other readiness conditions hold. A successful worker or pending
 merge does not qualify. Dependency lookup includes other queues, epics and
 completed archives. Human decisions and active assignments remain protected.
 
-The existing merge pass also reconciles dependency states at startup and on its
+In default scheduling the merge pass also reconciles dependency states at startup and on its
 regular interval, even with zero Ready items or no merges. This catches completions
 published elsewhere and missed updates after restart. The scheduler wakes after a
 merge pass to pick up newly Ready work. Lifecycle transactions and readback remain
@@ -152,24 +156,11 @@ status-field and hosted providers use their configured lifecycle convention.
 
 ## Check blocked items
 
-Every 15 minutes, the harness asks the work item provider for a Blocked count, excluding Waiting items.
-A positive count starts one separate unblock invocation using the configured
-`access` command. Agent-only providers use an access-agent count; configured file
-and GitHub providers count without a model call. Errors are logged and retried on
-the next interval; they never become zero counts or trigger recovery.
+The harness checks each directly Blocked item by ID. GitHub supplies the IDs in a paginated issue list. A file tracker that supplies only a count uses one read-only lookup to identify the items after a positive count. An agent-only tracker lists them directly. Unfinished writes and refused preparations remain eligible for a check after the count reaches zero.
 
-`scheduling.blocked_interval` (default 900 seconds) is the delay before the first
-check and between completed passes. `scheduling.unblock_timeout` (default 3600
-seconds) bounds recovery, including waiting for provider access. Checks do not
-overlap. Pause suppresses new checks and recovery; an already started pass may
-finish. Shutdown cancels and reaps recovery. The selected epic limits recovery;
-without an epic it covers the configured active queues. Active and pending retry
-assignments are excluded. New delivery admission waits during recovery.
+The recovery agent recommends a status and supplies any missing information. The harness publishes the handoff. Runnable work goes to Ready, an item waiting on an unfinished prerequisite goes to Queued, a saved candidate goes to Awaiting Review, and a decision goes to User Action Required with a question. A technical obstacle stays with recovery. The named blocker path has a durable limit of four passes per item. See the [recovery progress guarantee](docs/functional-spec.md#recovery-progress-guarantee) for the bound and how to resume after repair. The developer performs the proposed work.
 
-The agent rechecks blockers, resolves what it can through provider conventions,
-and records remaining causes and next actions. It preserves human approval gates,
-candidates, worktrees and newer decisions. Corrections requiring delivery return
-through normal dispatch. A successful scan does not mean every item was unblocked.
+The default `scheduling.blocked_interval` is 900 seconds. A worker reporting a blocker wakes the default scheduler. `scheduling.unblock_timeout` bounds each recovery turn and defaults to 3600 seconds. Pausing stops new recovery calls. Restarting resumes unfinished handoffs and preserves the attempt count. Recovery respects the selected epic, active assignments and pending retries. Other items can start while a blocker is being checked. [Recovery rules and exceptions](docs/functional-spec.md#uc-016-recheck-blocked-work)
 
 File observer commands must accept `action: blocked_count` and return only
 `{"blocked_count": N}`. Existing Ready requests stay unchanged. For status-field
@@ -197,6 +188,70 @@ uv run ruff check src tests
 uv run ruff format --check src tests
 ```
 
+Repository pytest runs select this checkout’s source for both imports and child processes, even with an interpreter installed in another checkout. Existing additional source paths are retained for paired-repository tests.
+
 Integration tests build a separate disposable Git project and exercise actual subprocesses, filesystem work items, worktrees, and merges. They do not run paid models or modify this repository's backlog.
 
-Manual item selection, automatic choice of human answers, dashboards, review gates owned by the harness, and direct provider transactions are absent. Earlier plans and evidence are retained only in [the historical archive](docs/archive/previous-workflow/README.md).
+The configured tracker supplies eligible items and publishes recovery changes. Developers and reviewers handle delivery. The project dashboard presents pending questions for the user to answer. Earlier plans and evidence are retained only in [the historical archive](docs/archive/previous-workflow/README.md).
+
+### Dispatch on changed evidence
+
+For a file provider whose observer supports the `dispatch_events` action, set
+`evidence_dispatch: true`. The foreground controller polls that observer using
+the configured project, queue paths, epic and exclusions. Each row contains an
+operation, one target and a stable evidence revision. The controller requests
+only the named target and records that row in `dispatch-receipts.sqlite3` under
+the configured state directory before starting a role. Repeated observations,
+including after restart, skip completed operations except a due assessment of a still-observed blocker. A successful delivery queues one
+integration check. A waiting, blocked, or user-action-required delivery queues a lifecycle
+handoff for its owner. Empty polls start no agent.
+
+The dev-methodology observer uses effective Ready eligibility and ignores
+activity notes when identifying changes to a ready item. A new or materially changed blocker gets a recovery assessment. If the observer continues to report the same cause, it waits until its retry is due. A declined preparation goes to recovery when the same Ready version is still offered. A blocked item's
+owner can also publish a new immutable evidence reference in the top-level
+`Recovery Evidence` field. For an independently prepared integration handoff,
+publish the approved candidate reference in `Integration Evidence` on its
+Running or Awaiting Review item. Human decisions use the existing decision
+command. The assigned role revalidates the referenced evidence and permissions.
+
+A development role can return `checkpoint` with a new full commit ID and the
+remaining action. The controller checks the assigned branch tip and resumes the
+same worktree. Only success queues product integration. An explicitly nontransient development failure
+requests scoped recovery so independently actionable work can continue.
+
+An operation recorded as `started` means the outcome may be unknown. On restart the
+controller requests scoped reconciliation for interrupted admissions. Interrupted merges
+remain pending for the merge role, which checks the saved invocation, candidate, target
+history and current provider state before completing remaining work. Verified landed work
+must not be replayed. A receipt becomes finished only when a merge outcome is reported. Keep the scheduling database across restarts. Provider read failures can be
+retried without launching a model.
+
+
+### Item budgets for paid Codex launches
+
+Paid named work requires `spending_admissions: true` and the existing
+`spending_gate` path setting. For paid work the path locates the budget directory.
+The launcher reads `item-budget-current.json` in that directory and does not use a
+lease file. The methodology monitor owns the ledger and verifies each canonical
+item approval and lifetime accounting. Its observation must be at most 60 seconds
+old and still match the exact canonical item revision.
+
+Under the shared admission lock, the launcher checks the approved cap, measured
+spend, hold state and prior receipt coverage. It saves a receipt before starting
+the backend. Missing or unreliable accounting, incomplete receipts and exhausted
+items block later launches. A held invocation can finish within its existing
+execution timeout. An observed crossing can exceed the approved cap because the
+admission does not reserve an amount for a request.
+
+The controller surfaces missing approvals as provider User Action Required
+decisions. Other accounting holds require explicit review before resumption.
+Deterministic answer and feedback saves remain available. Retain the current checkpoints, any legacy
+`spending-ledger.json` and the `spending-admissions` directory across restarts.
+After explicit review, run `--recheck-recovery ITEM` to release a budget intervention.
+The next launch still checks the current budget record and receipt coverage. Resolve any
+`spending-failure.json` diagnostic before clearing it.
+
+The legacy window gate remains available for configured non-Codex commands. Its
+authorization file uses version 2 and renewable timestamps. That watchdog can
+stop an invocation when its window expires. Paid Codex launches use the direct
+item budget check and a deadline-only supervisor.

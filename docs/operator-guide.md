@@ -8,9 +8,13 @@ The work item access agent selects ready items with satisfied dependencies, prio
 
 The development agent marks its item running, delivers it, and records its own status and delivery information. A user-action outcome means the question or action is already recorded in the item and its status is **User Action required**. The harness does not collect answers. Once the provider reports the item ready again, ordinary dispatch applies.
 
+Four records answer different recovery questions. The file provider owns the current lifecycle, decision and primary item locator. `worker-owners.sqlite3` owns runtime liveness and exclusive item/workspace reservation. Git owns the registered worktree, branch, HEAD and preserved dirty bytes. Dispatch receipts record controller intent and uncertainty; they do not override the other three authorities. A branch-side Running entry cannot prove that a worker is alive.
+
+If access preparation explicitly refuses a current Ready assignment, the controller can resume it without another model preparation only when `observe_recovery` returns a verified registered assignment for that exact Ready revision. The controller rechecks worker ownership before the provider read and again before dispatch. It also rechecks the Git worktree, symbolic branch, HEAD and item identity. Pause, capacity, pending writes, reconciliation, active items and reserved workspaces still block admission. The final worker reservation remains the atomic item/workspace guard. If another launcher wins that reservation, this controller starts no process and writes no recovery update.
+
 The discovering agent records defects through the provider. The development agent fixes blocking defects. New defect records are created in the current worktree and normally published with delivery. Waiting lifecycle checkpoints use the access-agent reconciliation described above; other provider-specific early publication belongs to the filesystem-provider specification.
 
-The merge agent identifies eligible work according to the project's convention, prepares integration with the latest target branch, runs required tests on the combined result, merges passing work, and updates the item. A successful development outcome triggers a check, not an assumption that a PR exists. Periodic checks also run. The merge agent reconciles competing attempts' work item information even when Git merges cleanly.
+The merge agent identifies eligible work according to the project's convention, prepares integration with the latest target branch, runs required tests on the combined result, merges passing work, and updates the item. A successful development outcome triggers a check, not an assumption that a PR exists. Default scheduling also runs a scan at startup and periodically. In file observer mode, a successful delivery or observed integration handoff starts a check for one item. See the [design and trigger table](functional-spec.md#how-a-change-reaches-the-shared-branch). The merge agent reconciles competing attempts' work item information even when Git merges cleanly. When an accepted packet delivers several named items, the merge agent verifies each item against the landed artifacts and its acceptance criteria. It closes each proven delivery and preserves genuine open decisions, remaining scope and other active assignments.
 
 ## Optional ready-count check
 
@@ -50,35 +54,42 @@ All requests contain `role`: `access`, `development`, or `merge`. Item identitie
 | --- | --- | --- |
 | `ready` | `limit`, `epic` (string or null), `outside`, `excluded`, `workspaces`, `instruction` | `{"items":[...]}` |
 | `blocked_count` | `epic`, `excluded`, `instruction` | `{"blocked_count":0}` (nonnegative integer) |
-| `unblock` | `epic`, `excluded`, `workspaces`, `instruction` | `{"status":"success","detail":"Actual recovery outcome"}` |
+| `assess_recovery` | `target_item`, `observation`, `evidence`, `previous_assessment`, `instruction` | `{"next_status":"Keep","work_item_update":{"instructions":"Recheck the assigned branch after the writer releases it."}}` |
+| `blocked_items` | Epic and excluded item IDs | Scoped blockers with ID, title and current revision |
+| `observe_recovery` | Target item, expected proposal and update ID when confirming a write | State, title, record and scheduling revisions, unfinished prerequisites. After a write, confirm the handoff and whether this update still owns the current revision |
+| `apply_recovery` | Target item, observed revision, proposal and update ID | Stored state, short detail and whether the revision was stale |
+| `reconcile` | `target_item`, `evidence`, `instruction` | A recovery status and concrete `detail` for the affected item |
 | `status` | `item` | `{"status":"running"}` or another provider-normalized status |
 | `failure` | `item`, `reason` | `{"transient":true}` after recording the failure |
-| `hold` | `item` | `{"updated":true}` after moving it to holding |
+| `escalate` | `item`, `reason`, `instruction` | Confirmed `user_action_required` with the question, or `superseded` with the newer disposition. A failed publication returns `failed` and detail. |
+| `hold` | `item`, recorded deprioritization reason and authority | `{"updated":true}` after moving it to holding |
 | `epic_complete` | `epic` | `{"complete":true}` only after all epic items are delivered |
 
 `ready` returns at most `limit` items, without duplicate IDs or shared active worktrees. With no epic it searches the whole backlog. With an epic, `outside=false` searches that epic and `outside=true` searches the rest of the backlog. `workspaces` lists previously returned item/worktree/branch identities so the access agent can inspect unpublished updates. Provider agents must distinguish those updates from subsequent human changes back to ready.
 
-Development requests contain `item` and `instruction`. Merge requests contain `instruction`. Both return:
+Development requests contain `item` and `instruction`. Merge requests contain `instruction`. In file observer mode, targeted merge and unblock requests also carry `target_item` and `evidence`, and ready selection names the requested item. Both return:
 
 ```json
 {"status":"success","transient":false,"detail":"Work delivered or integration checked"}
 ```
 
-Allowed statuses are `success`, `failed`, `user_action_required`, `waiting`, and `blocked`. Development agents report `waiting` or `blocked` only after publishing and reading back the corresponding lifecycle checkpoint without unfinished product changes. These outcomes release the worker without retries or Holding; the merge/recovery passes reconsider the item. `transient` and `detail` are optional for custom commands; defaults are false and empty text. The Codex structured schema requires all three. A nonzero exit cannot claim success. Missing results leave the delivery outcome unknown; malformed results are failures.
+Set `compact_development` to true to use focused prompts for fresh assignments. A single-item selection can carry its bounded access assessment into the next development request. The current item and recorded decisions remain authoritative. Checkpoints, registered resumes and interrupted work retain their recovery instructions.
+
+When a development request includes `allow_checkpoint: true`, the developer may return `checkpoint` with the full new branch-tip commit ID, a space, and the remaining action in `detail`. The ordinary statuses are `success`, `failed`, `user_action_required`, `waiting`, and `blocked`. Development agents report `waiting` or `blocked` only after publishing and reading back the corresponding lifecycle checkpoint without unfinished product changes. These outcomes release the worker without retries or Holding; the merge/recovery passes reconsider the item. `transient` and `detail` are optional for custom commands; defaults are false and empty text. The Codex structured schema requires all three. A nonzero exit cannot claim success. Missing results leave the delivery outcome unknown; malformed results are failures.
 
 ## Failure and process handling
 
-A development timeout kills and reaps the process group before recording the failure and deciding whether to retry. Explicit failed outcomes use the development agent's transient classification. Unknown failures use the access agent's classification. Nontransient failures and exhausted retries go to holding. Provider-update failures keep the item assigned and retry the provider operation after the polling interval.
+A development timeout kills and reaps the process group before recording the failure and deciding whether to retry. Explicit failed outcomes use the development agent's transient classification. Unknown failures use the access agent's classification. Nontransient failures and exhausted retries require a published question in User Action Required. Holding records the user's decision to deprioritize work. An uncertain escalation is reread before retry. The assignment remains protected during publication.
 
 When a process stops without an outcome, the access agent checks the item in its worktree. If it remains running, the replacement receives the same worktree and branch, an interruption notice, and instructions to assess existing work first. It may resume or discard only the interrupted attempt's work and restart, preserving unrelated work. These automatic replacement attempts share the two-retry budget.
 
-Monitoring is independent of provider calls, so slow backlog queries do not extend development timeouts. Access and merge commands also have configurable timeouts. Merge failures are reported and the next periodic check can try again; the two-retry delivery policy applies to work items, not merge scans.
+Monitoring is independent of provider calls, so slow backlog queries do not extend development timeouts. Access and merge commands also have configurable timeouts. Default scheduling reports merge failures and can try again on its next scan. File observer mode queues a state check for the affected item. In both modes, the two-retry delivery policy applies to work items, not merge scans.
 
-Pause prevents dispatch, including retry/recovery dispatch; it does not cancel current attempts or merge checks. Recovery tracks processes launched during the current foreground run. Harness restart/session restoration is outside this specification. Ctrl-C reaps all child process groups; worktree changes remain on disk.
+Pause prevents dispatch, including retry/recovery dispatch; it does not cancel current attempts or merge checks. Recovery tracks processes launched during the current foreground run. File observer mode retains pending handoffs across a controller restart and reconciles interrupted assignments using their saved branch and worktree. Ctrl-C reaps all child process groups; worktree changes remain on disk.
 
 ## Activity output
 
-Every harness event and stdout/stderr chunk is echoed and appended to `activities.jsonl`. The matching `otel.jsonl` entry is an OTLP `ExportLogsServiceRequest` JSON object with the service name, timestamp, run identity, event name, and associated fields. This is a local OTLP log export; the harness does not send it to a network collector. Per-invocation `output.log` retains the exact combined output bytes.
+The controller atomically replaces `heartbeat.json` with its latest status. Heartbeats never enter console output, the activity log or telemetry. Operational events go to the console, `activities.jsonl` and the local OTLP export `otel.jsonl`. Each JSONL file is capped at 8 MiB and keeps roughly its newest half at rollover. Agent diagnostics keep up to 1 MiB per invocation for the most recent 32 invocations and any still writing. Structured assignments, decisions and results are retained separately. The Codex adapter emits bounded progress messages, usage and completion, and drops token deltas and tool transcripts. For unattended runs redirect console output to the null device or a size-limited system logger.
 
 
 ## Monitoring events
@@ -134,7 +145,7 @@ Request example:
 
 Required fields are exact; extra fields are rejected. `project` must match the configuration. `workspace` is the existing authoritative source workspace, including a current unpublished worktree handoff where appropriate. `locator` is the provider record reference. For filesystem observations, revision is SHA256 of locator UTF-8 bytes, a NUL byte, and exact file bytes—the dashboard's observation convention, not a Git commit. Other providers use their opaque revision. Question and candidate are exact observed values; candidate is null when the pending request names none.
 
-`decision.kind` is `allow`, `cancel`, or `answer`. Allow/cancel require `answer:null`. Answer requires exact nonempty selected/free-text text. Allow can grant one named permission when the alternative is withholding that same permission (for example, authorize this verification or keep it paused). It cannot select among competing implementations/endpoints, supply a free-text answer, or attest that an external action such as enabling Docker has occurred. Cancel means cancel the item, not dismiss the dialog. Approval covers only the named pending request/candidate, never unrelated work or automatic merging.
+`decision.kind` is `allow`, `cancel`, or `answer`. Allow/cancel require `answer:null`. Answer requires exact nonempty selected/free-text text. Allow accepts a single affirmative path, including resuming a check after a requested manual prerequisite. For example, clicking Allow on an unlock prompt authorizes the browser-access recheck. The worker measures whether access is available. An ambiguous implementation choice or missing input requires an explicit answer. Cancel means cancel the item, not dismiss the dialog. Approval covers only the named pending request/candidate, never unrelated work or automatic merging.
 
 The harness derives `decision_id` as SHA256 of the canonical complete submission (normalized project/workspace paths, sorted JSON keys, UTF-8, compact separators). Repeating the exact submission retains that identity. The provider must store the identity, complete decision and resolution in durable item history and check it before reapplying. Lost responses are retried with the unchanged observation/decision; a confirmed prior decision returns `already_applied`. A revision mismatch alone does not discard the human decision. The agent uses focused provider history to establish whether only an unrelated note or no-op scan changed. If question, candidate, scope/conditions, alternatives and pending resolution are unchanged, it retains the original submission/revision/decision ID, validates the latest revision for its conditional write, and preserves intervening history. A changed decision-relevant field or unverifiable comparison is rejected; approval is never broadened. An intervening published handoff still requires an authoritative source observation.
 
@@ -163,7 +174,7 @@ Exit 0 means `applied` or `already_applied`, with `persisted:true` and resolutio
 
 ### Provider serialization and upgrade prerequisite
 
-The runner holds `provider-coordination.lock` for its lifetime. A decision command requires an actively held compatible lease for the same project; a stale file, stopped runner, wrong project, or older runner does not qualify. All access-agent invocations (including ordinary selection/status/failure/hold calls) share `provider.lock` in that state directory. Lock waits yield asynchronously, so monitoring heartbeats continue. Locks release on completion, cancellation, or process exit. A second upgraded runner cannot take the same lease.
+The runner holds `provider-coordination.lock` for its lifetime. A decision command requires an actively held compatible lease for the same project; a stale file, stopped runner, wrong project, or older runner does not qualify. A named access invocation takes an exclusive item lock and shared access to `provider.lock`. Other items can proceed concurrently. A backlog-wide invocation takes exclusive access to `provider.lock`. Lock waits yield asynchronously, so monitoring heartbeats continue. Locks release on completion, cancellation, or process exit. A second upgraded runner cannot take the same lease.
 
 This is local cooperative serialization, not a distributed provider lock. The operator must retain sole runner ownership and use the same state directory; an unrelated runner configured elsewhere cannot be detected by this lease. Development/merge agents and external writers may update records directly. The provider therefore must validate the observed revision and use its native conditional-update/transaction safeguards. If it cannot establish safe mutation, it must reject. The harness does not implement filesystem/GitHub transactions or parse work-item Markdown.
 
@@ -193,29 +204,18 @@ Ready selection must reconcile that published decision into the exact assigned w
 
 ## Periodic blocked recovery
 
-UC-016 checks every `scheduling.blocked_interval` seconds (900 by default), starting
-after the first interval. A positive provider count starts an `access` invocation
-with action `unblock`. Its required status is `success`, `failed`, or
-`user_action_required`, and required `detail` describes the actual result.
-It shares provider serialization with selection and human decisions. Recovery
-waits and execution together are bounded by `scheduling.unblock_timeout` (3600 by
-default), rather than the short `access_timeout`. Timeouts cancel and reap the
-process group and report an unknown recovery outcome; persisted partial work is
-rechecked on the next interval. No delivery retry budget is reset or consumed.
+File observer mode assesses each new or changed blocker once and passes the previous outcome to subsequent assessments of the same cause. Other due items can be assessed while the first awaits its retry. Developer slots remain available throughout.
 
-The next interval starts after the previous pass finishes. Paused or completed
-runs skip checks; a pause arriving during a count suppresses recovery. Existing
-recovery may finish after pause. Active and pending retry assignments are excluded,
-and new delivery admission waits for recovery. Existing delivery and merge agents
-continue; the recovery agent must revalidate ownership and use provider transactions.
-It does not perform product delivery or merge, invent human answers, or resume
-Holding/User Action Required records. Unresolved blockers retain their evidence.
+Default scheduling uses GitHub’s paginated issues or a read-only access inventory to identify each blocker. For a legacy file count command, a positive count triggers the inventory. The runner assesses only due items, with active assignments and pending retries excluded. Pause stops new assessments. Each named recovery has its own timeout. An interrupted assessment is reaped, and the runner rechecks the tracker before another write. The developer retry budget is separate.
+
+With a configured file recovery command, a valid unfinished prerequisite routes directly to Queued. For other blockers the agent reads the item and selects an exit. A runnable workspace repair goes to Ready. After two assessment reservations, the runner reports the technical obstacle and waits for a scheduled recheck before reassessing. A verified answer goes directly to preparation. A user decision requires a specific outstanding choice. All named recovery actions share the [four-pass limit](functional-spec.md#recovery-progress-guarantee), including failed reads and replay of partial writes. When recovery is parked, inspect the last obstacle and repair it. Run `agentic-harness --config CONFIG --recheck-recovery ITEM` to allow the next poll. A response of `rearmed: false` means the item had no parked recovery. The recovery agent sets `work_item_update` to null when the record already gives the next assignee enough information. If work remains and instructions are missing, it tells the assigned developer what to do and how to verify the result. The harness validates the revision and publishes the change. For the supported review and user-question fields, see [Recheck blocked work](functional-spec.md#uc-016-recheck-blocked-work).
+
+With provider-managed recovery, the runner sends the recommendation and observed revision to a separate access invocation for conditional publication. A fresh read verifies the resulting state. A false acknowledgement consumes an attempt. In either mode, the assigned developer performs the proposed work.
 
 `blocked_count` reports count and epic. `blocked_count_failed` reports read,
 validation or timeout errors at ERROR. `unblock_started` reports a positive trigger;
 `provider_started` identifies the actual invocation after lock acquisition.
-`unblock_finished` carries the validated status and detail; it does not imply an
-empty Blocked queue. `unblock_error` reports invocation failures/timeouts at ERROR.
+`dispatch_result` records the named transition after readback. `unblock_error` reports invocation failures/timeouts at ERROR.
 All use the normal console, JSONL and OTEL writer.
 
 ## Dependency waiting
@@ -229,3 +229,71 @@ pending merge, cancellation, or missing evidence does not satisfy a dependency.
 The scheduler wakes after merge-agent termination to observe published promotions.
 See [the provider protocol](work-item-provider-protocol.md#waiting-lifecycle) for
 provider conventions and external-provider compatibility limits.
+
+For projects that enable human acceptance after delivery, configure the file
+provider’s delivery_action_command with the argument list for its mutation
+command. The command reads a JSON object with action set to delivery_action and
+the complete submission on standard input. It returns a JSON object containing
+the delivery_action result. Supply this setting to both the controller and the
+decision CLI. The existing read-only observer command remains independently configured.
+
+Run the decision CLI with --decision-capabilities and the same --config as the
+controller to check support. A delivery-actions-v1 request can proceed when the
+CLI and the live controller both advertise that protocol. The CLI checks the
+live lease again under the exclusive provider lock before starting the command.
+Accept, request changes, and create follow-up bind to the observed source revision
+and a unique operation ID. Retry the saved submission after an uncertain result.
+
+
+## Delivery context and evidence reuse
+
+Checkpoint handoffs use at most 16 entries per list and 8 KiB overall. Entries are nonempty single lines of at most 480 characters. Both evidence-list entries and outcome evidence identify literal repository-relative regular files committed at the checkpoint revision. Explanations belong in completed/remaining or in the referenced file; empty lists represent absent entries. The output schema constrains entry shape, and runtime validation independently verifies committed files before accepting progress.
+
+Targeted merge requests include the runtime state directory and existing request, result and output paths when the evidence identifies a local invocation. The merge agent checks the saved item and candidate binding before reusing evidence. These paths avoid runtime-directory discovery; they do not establish acceptance.
+
+Access assignments keep reads scoped to the requested provider operation and its authority.
+Development and merge assignments load applicable guidance once and inspect source ranges
+needed for their next decision. Ordinary command output is bounded to 2,000 tokens;
+long test logs stay on disk with summaries and failures returned to the agent. Required
+source and skill reads remain complete, using additional ranges when necessary.
+Independent reviewers and verifiers start without inherited conversation history. Their
+handoff names the requirements, base and candidate revisions, changed paths, relevant
+commands and evidence. They independently inspect that evidence. Review and test results
+are reused only while their candidate, inputs and requirements match; integration-sensitive
+and deployed checks remain required. An interrupted merge reconciles saved receipts with
+target history before repeating work that may already have landed.
+On restart, an interrupted merge remains pending for that merge role instead of becoming
+a finished receipt after an access-only assessment. Legacy interrupted receipts with no
+reported result and an exact matching interruption record are recovered the same way;
+reported successes and failures are preserved. A successful verified result settles the
+original receipt once.
+Before launching that merge agent, the controller reads the authoritative item state.
+Already delivered, accepted, abandoned or superseded items settle their stale receipt
+without a model call. A failed state read keeps the merge retryable after the normal
+poll interval, including across restart, without launching a model or claiming closure.
+Unrelated work is protected through scoped writes and staging plus relevant Git checks.
+Live runtime logs and monitoring records are not frozen acceptance inputs; agents avoid
+whole-workspace hashing and investigate unrelated changes only when they overlap their
+operation or indicate an accidental modification. Candidate, evidence and deployed
+artifact checks remain required.
+
+The Codex adapter also enforces a 2,000-token retained tool-output budget and requests
+history compaction at 65,000 tokens for all agent threads, including scheduling, recovery,
+and ephemeral access scans. These are local
+thread settings, not changes to the user's global configuration or model context window.
+Compaction does not waive an acceptance gate: agents retain evidence references and verify
+required inputs. Complete logs remain on disk for targeted inspection. Measure total usage
+including compaction and descendant reviewers when assessing a delivery's consumption.
+The settings use Codex's documented [configuration interface](https://developers.openai.com/codex/config-reference/).
+
+Named delivery assignments read shared provider rules and the requested operation, rather
+than treating inventory, archive and unrelated recovery procedures as startup tasks.
+Chat archiving belongs to the harness's existing mechanical cleanup loop; delivery and
+access agents return their result without discovering or calling chat-archive tools.
+
+For screenshot-backed delivery, keep the original accepted evidence commit pinned across
+upstream integration. Validate that original handoff, then compare retained requirements,
+fix paths and evidence against the resolved candidate and run affected integrated/deployed
+checks. A resolved merge commit is not a replacement evidence commit. Recapture is needed
+for a changed visual requirement that cannot otherwise be established, not simply because
+upstream changes make the resolved candidate differ from the original handoff.

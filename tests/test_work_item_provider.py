@@ -414,3 +414,449 @@ def test_invalid_blocked_provider_settings(kind, key, value, tmp_path):
         settings.update(repository="owner/repo", ready_label="Ready")
     with pytest.raises(ValueError, match=key):
         configured_provider({"project": str(tmp_path), "work_item_provider": settings})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("observe_recovery", {"state": "Ready", "revision": "abc"}),
+        ("observe_recovery", {"state": "Blocked", "revision": None}),
+        ("apply_recovery", {"state": "Ready"}),
+        ("apply_recovery", {"state": "Ready", "detail": "ok", "stale": "no"}),
+    ],
+)
+def test_invalid_recovery_response_cannot_acknowledge_transition(tmp_path, field, value):
+    response = json.dumps({field: value})
+    provider = file_provider(tmp_path, "print(" + repr(response) + ")")
+    with pytest.raises(ValueError):
+        asyncio.run(provider.count({}, field))
+
+
+@pytest.mark.parametrize(
+    "observation",
+    [
+        None,
+        {"state": "Ready", "revision": "x"},
+        {"state": "Blocked", "revision": "x", "scheduling_issue": "cycle"},
+        {"state": "Blocked", "revision": "x", "resumed": True},
+        {"state": "Blocked", "revision": "x", "resumed": "false"},
+        {"state": "Blocked", "revision": "x", "unfinished_prerequisites": "other"},
+        {"state": "Blocked", "revision": "x", "unfinished_prerequisites": [" "]},
+        {"state": "Holding", "revision": "x", "handoff_confirmed": 1},
+        {"state": "Holding", "revision": "x", "in_scope": "false"},
+        {"state": "Blocked", "revision": "x", "answered_assignment": {}},
+        {"state": "Ready", "revision": "x", "dispatch_revision": "v", "answered_assignment": []},
+        {"state": "Ready", "revision": "x", "dispatch_revision": "v", "answered_assignment": {}},
+    ],
+)
+def test_file_tracker_rejects_ambiguous_recovery_observations(tmp_path, observation):
+    response = json.dumps({"observe_recovery": observation})
+    provider = file_provider(tmp_path, "print(" + repr(response) + ")")
+    with pytest.raises(ValueError):
+        asyncio.run(
+            provider.count({"action": "observe_recovery", "item_id": "test"}, "observe_recovery")
+        )
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"answer": "  Keep the restriction.\n"},
+        {"decision": {"kind": "allow", "answer": None}},
+        {"decision": {"kind": "answer", "answer": "  Keep the restriction.\n"}},
+        {"decision": {"kind": "answer", "answer": "Exact"}, "answer": "Exact"},
+    ],
+)
+def test_file_tracker_preserves_saved_typed_choice_and_legacy_answer(tmp_path, choice):
+    binding = {
+        "decision_id": "d" * 64,
+        "branch": "work/item",
+        "checkpoint": "a" * 40,
+        "original_request": "Original permission and limits",
+        "answered_request": "Approved question",
+        **choice,
+    }
+    observation = {
+        "state": "Ready",
+        "revision": "r",
+        "dispatch_revision": "v",
+        "answered_assignment": binding,
+    }
+    provider = file_provider(
+        tmp_path, "print(" + repr(json.dumps({"observe_recovery": observation})) + ")"
+    )
+    result = asyncio.run(
+        provider.count({"action": "observe_recovery", "item_id": "test"}, "observe_recovery")
+    )
+    assert result["answered_assignment"] == binding
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {},
+        {"decision": None},
+        {"decision": []},
+        {"decision": {"kind": "allow", "answer": "yes"}},
+        {"decision": {"kind": "allow", "answer": None}, "answer": "yes"},
+        {"decision": {"kind": "answer", "answer": "saved"}, "answer": "changed"},
+        {"decision": {"kind": "answer", "answer": None}},
+        {"decision": {"kind": "answer", "answer": "  "}},
+        {"decision": {"kind": "cancel", "answer": None}},
+        {"decision": {"kind": "hold", "answer": None}},
+        {"decision": {"kind": "retry_blocked", "answer": "retry"}},
+        {"decision": {"kind": "allow", "answer": None, "extra": True}},
+    ],
+)
+def test_file_tracker_rejects_ambiguous_or_nonadmitting_choice(tmp_path, choice):
+    binding = {
+        "decision_id": "d" * 64,
+        "branch": "work/item",
+        "checkpoint": "a" * 40,
+        "original_request": "Original permission",
+        "answered_request": "Approved question",
+        **choice,
+    }
+    observation = {
+        "state": "Ready",
+        "revision": "r",
+        "dispatch_revision": "v",
+        "answered_assignment": binding,
+    }
+    provider = file_provider(
+        tmp_path, "print(" + repr(json.dumps({"observe_recovery": observation})) + ")"
+    )
+    with pytest.raises(ValueError):
+        asyncio.run(
+            provider.count({"action": "observe_recovery", "item_id": "test"}, "observe_recovery")
+        )
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [({"item_status": "User Action Required"}, "user_action_required"), ([], None)],
+)
+def test_file_tracker_reads_individual_status_for_recovery(tmp_path, result, expected):
+    source = "import json,sys\nassert json.load(sys.stdin) == {'action':'item_status','item_id':'pilot'}\n"
+    provider = file_provider(tmp_path, source + "print(" + repr(json.dumps(result)) + ")")
+    assert asyncio.run(provider.item_status("pilot")) == expected
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        None,
+        [None],
+        [["ready", "only two fields"]],
+        [["bad", "pilot", "rev"]],
+        [["ready", "pilot", None]],
+    ],
+)
+def test_file_observer_rejects_invalid_dispatch_records(tmp_path, records):
+    provider = file_provider(
+        tmp_path, "print(" + repr(json.dumps({"dispatch_events": records})) + ")"
+    )
+    with pytest.raises(ValueError, match="Invalid file-provider dispatch events"):
+        asyncio.run(provider.dispatch_events(epic=None, outside=False, excluded=[]))
+
+
+def test_named_github_recovery_requires_a_blocked_label(tmp_path):
+    provider = GitHubWorkItemProvider(str(tmp_path), "o/r", "ready", "gh")
+    with pytest.raises(ValueError, match="blocked_label"):
+        asyncio.run(provider.blocked_items(epic="release", excluded=[]))
+
+
+@pytest.mark.parametrize("command", ["script", [], ["cmd", " "]])
+def test_invalid_file_recovery_command_is_not_a_configured_writer(tmp_path, command):
+    with pytest.raises(ValueError, match="recovery_command"):
+        configured_provider(
+            {
+                "project": str(tmp_path),
+                "work_item_provider": {
+                    "type": "file",
+                    "command": ["observe"],
+                    "recovery_command": command,
+                },
+            }
+        )
+
+
+def test_registered_assignment_revalidates_exact_ready_binding_and_primary_locator(tmp_path):
+    import subprocess
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+    project = tmp_path / "project"
+    workspace = tmp_path / "saved-work"
+    project.mkdir()
+    git(project, "init", "-b", "main")
+    git(project, "config", "user.email", "test@example.invalid")
+    git(project, "config", "user.name", "Harness test")
+    item_path = project / "backlog/ready/resumable-assignment.md"
+    item_path.parent.mkdir(parents=True)
+    item_path.write_text("Status: Ready\nWork Item ID: pilot\n\n## Task\nResume it.\n")
+    git(project, "add", ".")
+    git(project, "commit", "-m", "Ready pilot")
+    git(project, "worktree", "add", "-b", "work/pilot", str(workspace))
+    historical_candidate = git(workspace, "rev-parse", "HEAD")
+    (workspace / "checkpoint.txt").write_text("registered assignment\n")
+    git(workspace, "add", "checkpoint.txt")
+    git(workspace, "commit", "-m", "Record assignment checkpoint")
+    tip = git(workspace, "rev-parse", "HEAD")
+    assigned_item = workspace / "backlog/ready/resumable-assignment.md"
+    assigned_item.write_text(assigned_item.read_text() + "\nUnpublished progress.\n")
+    (workspace / "dirty.txt").write_bytes(b"preserve these exact bytes\x00\xff")
+    observation = {
+        "state": "Ready",
+        "revision": "record-v1",
+        "dispatch_revision": "ready-v1",
+        "future_observation_field": {"retained": True},
+        "primary_locator": {
+            "path": "backlog/ready/resumable-assignment.md",
+            "revision": "record-v1",
+        },
+        "verified_assignment": {
+            "branch": "work/pilot",
+            "path": "backlog/ready/resumable-assignment.md",
+            "commit": tip,
+            "worktree": str(workspace),
+            "unpublished": True,
+        },
+        "reconciliation": {
+            "fingerprint": "facts-v1",
+            "detail": "Preserve unpublished assignment bytes.",
+            "future_reconciliation_field": "ignored",
+            "facts": {
+                "revision": "ready-v1",
+                "trigger": "Preparation refused for Ready revision ready-v1",
+                "state": "Ready",
+                "assignment": {
+                    "ref": "refs/heads/work/pilot",
+                    "tip": tip,
+                    "path": "backlog/ready/resumable-assignment.md",
+                    "bound": True,
+                    "workspace": str(workspace),
+                    "state": "Running",
+                    "candidate": historical_candidate,
+                    "on_branch": True,
+                    "unpublished": True,
+                },
+                "owner": None,
+                "issue": None,
+                "clean": True,
+                "dependencies": [],
+                "unfinished": [],
+                "diagnostics": [],
+                "question": None,
+                "future_fact": "ignored",
+            },
+        },
+    }
+    provider = FileWorkItemProvider(
+        str(project),
+        ["backlog/ready"],
+        "status-folders",
+        ["observe"],
+        recovery_command=["recover"],
+    )
+    provider.count = AsyncMock(return_value=observation)
+
+    assignment = asyncio.run(provider.registered_assignment("pilot", "ready-v1"))
+
+    assert assignment == {
+        "binding": {"id": "pilot", "worktree": str(workspace), "branch": "work/pilot"},
+        "payload": {
+            "primary_locator": "backlog/ready/resumable-assignment.md",
+            "ready_revision": "ready-v1",
+            "checkpoint_path": "backlog/ready/resumable-assignment.md",
+            "checkpoint_tip": tip,
+            "preserve_dirty_work": True,
+            "preserve_outstanding_gates": True,
+        },
+    }
+    provider.count.assert_awaited_once_with(
+        {
+            "action": "observe_recovery",
+            "item_id": "pilot",
+            "reconciliation": {"evidence": "Preparation refused for Ready revision ready-v1"},
+        },
+        "observe_recovery",
+        command=["recover"],
+    )
+    assert (workspace / "dirty.txt").read_bytes() == b"preserve these exact bytes\x00\xff"
+    assert assigned_item.read_text().endswith("Unpublished progress.\n")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "changed_revision",
+        "pending_question",
+        "diagnostics",
+        "issue",
+        "wrong_branch",
+        "wrong_commit",
+        "wrong_path",
+        "missing_workspace",
+    ],
+)
+def test_registered_assignment_rejects_changed_or_unverified_facts(tmp_path, fault):
+    import copy
+    import subprocess
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+    project = tmp_path / "project"
+    workspace = tmp_path / "workspace"
+    project.mkdir()
+    git(project, "init", "-b", "main")
+    git(project, "config", "user.email", "test@example.invalid")
+    git(project, "config", "user.name", "Harness test")
+    path = project / "backlog/ready/pilot.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("Work Item ID: pilot\nStatus: Ready\n")
+    git(project, "add", ".")
+    git(project, "commit", "-m", "Ready")
+    git(project, "worktree", "add", "-b", "work/pilot", str(workspace))
+    tip = git(workspace, "rev-parse", "HEAD")
+    facts = {
+        "revision": "ready-v1",
+        "trigger": "Preparation refused for Ready revision ready-v1",
+        "state": "Ready",
+        "assignment": {
+            "ref": "refs/heads/work/pilot",
+            "tip": tip,
+            "path": "backlog/ready/pilot.md",
+            "bound": True,
+            "workspace": str(workspace),
+        },
+        "owner": None,
+        "issue": None,
+        "clean": True,
+        "dependencies": [],
+        "unfinished": [],
+        "diagnostics": [],
+        "question": None,
+    }
+    observation = {
+        "state": "Ready",
+        "revision": "record-v1",
+        "dispatch_revision": "ready-v1",
+        "primary_locator": {"path": "backlog/ready/pilot.md", "revision": "record-v1"},
+        "verified_assignment": {
+            "branch": "work/pilot",
+            "path": "backlog/ready/pilot.md",
+            "commit": tip,
+            "worktree": str(workspace),
+            "unpublished": False,
+        },
+        "reconciliation": {"fingerprint": "one", "facts": facts, "detail": None},
+    }
+    broken = copy.deepcopy(observation)
+    broken_facts = broken["reconciliation"]["facts"]
+    if fault == "changed_revision":
+        broken["dispatch_revision"] = "ready-v2"
+    elif fault == "pending_question":
+        broken_facts["question"] = {"resolved": False}
+    elif fault == "diagnostics":
+        broken_facts["diagnostics"] = ["ambiguous owner"]
+    elif fault == "issue":
+        broken_facts["issue"] = "owner conflict"
+    elif fault == "wrong_branch":
+        broken["verified_assignment"]["branch"] = "work/other"
+    elif fault == "wrong_commit":
+        broken["verified_assignment"]["commit"] = "0" * 40
+    elif fault == "wrong_path":
+        broken["verified_assignment"]["path"] = "backlog/ready/other.md"
+    else:
+        broken["verified_assignment"]["worktree"] = str(tmp_path / "missing")
+    provider = FileWorkItemProvider(
+        str(project),
+        ["backlog/ready"],
+        "status-folders",
+        ["observe"],
+        recovery_command=["recover"],
+    )
+    provider.count = AsyncMock(return_value=broken)
+
+    assert asyncio.run(provider.registered_assignment("pilot", "ready-v1")) is None
+
+
+def test_git_commit_hint_tracks_current_checkout_and_preserves_last_good_observation(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    from backlog_harness.work_item_provider import GitCommitWatch
+
+    def git(repo, *args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    assert GitCommitWatch.open(tmp_path) is None
+    git(tmp_path, "init", "-b", "main")
+    git(tmp_path, "config", "user.email", "wake@example.invalid")
+    git(tmp_path, "config", "user.name", "Wake test")
+    watch = GitCommitWatch.open(tmp_path)
+    assert not watch.changed()
+    git(tmp_path, "commit", "--allow-empty", "-m", "First")
+    assert watch.changed() and not watch.changed()
+    git(tmp_path, "pack-refs", "--all", "--prune")
+    assert watch.changed() and not watch.changed()
+    other = tmp_path / "other"
+    git(tmp_path, "worktree", "add", "-b", "other", str(other))
+    linked = GitCommitWatch.open(other)
+    git(other, "commit", "--allow-empty", "-m", "Independent branch")
+    assert linked.changed() and not watch.changed()
+    git(other, "checkout", "--detach", "HEAD")
+    assert linked.changed()
+    head = Path(git(other, "rev-parse", "--absolute-git-dir")) / "HEAD"
+    original = head.read_bytes()
+    head.unlink()
+    assert not linked.changed()
+    head.write_bytes(b"ref: ../../outside\n")
+    assert not linked.changed()
+    head.write_bytes(original)
+    assert not linked.changed()
+
+
+@pytest.mark.parametrize("awaiting", ["work", [""], [42]])
+def test_malformed_handoff_exclusions_refuse_admission(tmp_path, awaiting):
+    provider = file_provider(
+        tmp_path,
+        "print("
+        + repr(
+            json.dumps(
+                {
+                    "ready_count": 1,
+                    "awaiting_integration": awaiting,
+                }
+            )
+        )
+        + ")",
+    )
+    with pytest.raises(ValueError, match="awaiting integration"):
+        count(provider)
+
+
+def test_file_blocked_count_rejects_inconsistent_inventory(tmp_path):
+    provider = file_provider(tmp_path, 'print(\'{"blocked_count":1,"blocked_items":[]}\')')
+    with pytest.raises(ValueError, match="count disagrees"):
+        asyncio.run(provider.blocked_selection(epic=None, excluded=[]))
+
+
+def test_blocked_selection_accepts_legacy_count_and_named_blockers(tmp_path):
+    provider = file_provider(tmp_path, "print('{\"blocked_count\":0}')")
+    assert asyncio.run(provider.blocked_selection(epic=None, excluded=[])) == (0, None)
+    provider = file_provider(tmp_path, 'print(\'{"blocked_count":0,"blocked_items":[]}\')')
+    assert asyncio.run(provider.blocked_selection(epic=None, excluded=[])) == (0, [])
+    assert (
+        asyncio.run(
+            provider.count(
+                {"excluded": []},
+                "blocked_count",
+                command=[sys.executable, "-c", "print('{\"blocked_count\":0}')"],
+            )
+        )
+        == 0
+    )

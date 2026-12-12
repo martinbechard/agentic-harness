@@ -251,3 +251,25 @@ def test_five_minutes_requires_both_end_and_last_activity(status, updated, ended
 @pytest.mark.parametrize("section", [None, {"id": "custom", "name": "Pinned"}])
 def test_unpinned_sections_remain_eligible(section):
     assert codex.completed_before(thread(section=section), "/project", 100)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Backlog — Find ready work",
+        "Backlog — Reconcile lifecycle",
+        "Backlog — Find ready work — item",
+        "Backlog — Reconcile lifecycle — item",
+    ],
+)
+def test_visible_scan_chats_survive_periodic_cleanup(tmp_path, name):
+    config = tmp_path / ".agent-ops"
+    config.mkdir()
+    preference = config / "backlog-chat-history.json"
+    candidate = thread(cwd=str(tmp_path), name=name)
+    assert codex.completed_before(candidate, tmp_path, 100)
+    preference.write_text("true")
+    assert not codex.completed_before(candidate, tmp_path, 100)
+    assert codex.completed_before(dict(candidate, name="Backlog — Check status"), tmp_path, 100)
+    preference.write_text("false")
+    assert codex.completed_before(candidate, tmp_path, 100)
