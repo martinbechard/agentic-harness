@@ -113,7 +113,8 @@ class Process:
             owners.reserve(self.id, request["item"])
         folder_created = False
         try:
-            folder.mkdir(parents=True)
+            # Request, output and result can each include private human input.
+            folder.mkdir(parents=True, mode=0o700)
             folder_created = True
             self.result = folder / "result.json"
             request_path = folder / "request.json"

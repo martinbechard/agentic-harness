@@ -1014,7 +1014,8 @@ def test_human_submission_capability_is_never_advertised_as_standalone(project):
     assert live["live_coordinator_protocols"] == ["delivery-actions-v1"]
 
 
-def test_confirmed_spending_refusal_allows_saved_assessment_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reconcile_sdk", [False, True])
+def test_saved_assessment_retry_uses_existing_execution(tmp_path, monkeypatch, reconcile_sdk):
     import asyncio
 
     from backlog_harness import human_submission
@@ -1082,19 +1083,34 @@ def test_confirmed_spending_refusal_allows_saved_assessment_retry(tmp_path, monk
             payload = {"action": "assess_decision", "evidence": observed}
             (runtime / "request.json").write_text(json.dumps(payload))
             ownership[1](invocation, payload)
+            if reconcile_sdk:
+                (runtime / "sdk-execution.json").write_text("{}")
+                raise RuntimeError("Result unavailable")
             (runtime / "backend-not-started").write_text("Spending authorization changed")
             raise RuntimeError("Spending authorization changed")
         return proposal
 
     monkeypatch.setattr(human_submission, "provider_operation", provider_operation)
     monkeypatch.setattr(human_submission, "assess_saved", assess_saved)
-    agents = type(
-        "Agents", (), {"config": {"state": str(tmp_path / "state"), "project": str(tmp_path)}}
-    )()
+    from backlog_harness import codex
+
+    command = ["codex", "--codex-bin", "/chosen/codex"]
+
+    async def reconcile(runtime, invocation, cwd, *, access):
+        assert cwd == request["workspace"]
+        assert access == command
+        return {"status": "completed", "result": proposal}
+
+    monkeypatch.setattr(codex, "reconcile_assessment", reconcile)
+    config = {"state": str(tmp_path / "state"), "project": str(tmp_path.parent), "access": command}
+    agents = type("Agents", (), {"config": config})()
     folder = tmp_path / "job"
     first = asyncio.run(human_submission.process(agents, request, folder, require_saved=True))
     assert first["status"] == "saved" and first["processing"] == "failed"
     second = asyncio.run(human_submission.process(agents, request, folder, require_saved=True))
+    if reconcile_sdk:
+        assert second == processed and calls == 1
+        return
     assert second == processed and calls == 2
     state = json.loads((folder / "submission-state.json").read_text())
     assert state["attempts"][0]["launch"] == "failed_before_start"

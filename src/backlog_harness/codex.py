@@ -25,7 +25,7 @@ async def reconcile_assessment(runtime, request, cwd, *, access=()):
     execution = json.loads(path.read_text())
     # Only trusted launch configuration can select an executable. The journal
     # binds that choice but must never supply a command to launch.
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--codex-bin")
     try:
         configured, _ = parser.parse_known_args(access)

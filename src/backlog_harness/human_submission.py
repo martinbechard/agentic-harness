@@ -312,7 +312,7 @@ async def process(agents, request, folder, *, require_saved=False):
                             observed = await reconcile_assessment(
                                 runtime,
                                 invocation,
-                                agents.config["project"],
+                                request["workspace"],
                                 access=agents.config["access"],
                             )
                             last.setdefault("runtime_observations", []).append(observed)
